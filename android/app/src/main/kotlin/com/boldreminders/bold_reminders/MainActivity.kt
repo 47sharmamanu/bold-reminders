@@ -78,8 +78,19 @@ class MainActivity : FlutterActivity() {
                         if (ok) AlarmStore.log(this, "sync", "Test alarm scheduled for ${AlarmStore.timeText(at)}")
                         result.success(ok)
                     }
+                    "scheduleWrapTest" -> {
+                        val minutes = call.argument<Int>("minutes") ?: 1
+                        val at = System.currentTimeMillis() + minutes * 60_000L
+                        val ok = AlarmScheduler.schedule(
+                            this, CalendarSync.TEST_WRAP_ID, "Deep work (test)", at, "Test",
+                            AlarmStore.KIND_WRAP, at + CalendarSync.WRAP_BEFORE_MS
+                        )
+                        if (ok) AlarmStore.log(this, "sync", "Test wrap-up alarm scheduled for ${AlarmStore.timeText(at)}")
+                        result.success(ok)
+                    }
                     "cancelTest" -> {
                         AlarmScheduler.cancel(this, CalendarSync.TEST_ALARM_ID)
+                        AlarmScheduler.cancel(this, CalendarSync.TEST_WRAP_ID)
                         AlarmStore.log(this, "sync", "Test alarm cancelled")
                         result.success(null)
                     }
@@ -129,7 +140,8 @@ class MainActivity : FlutterActivity() {
         return AlarmStore.pending(this).filter { it.at > now - 60_000L }.map {
             mapOf(
                 "id" to it.id, "title" to it.title, "at" to it.at, "detail" to it.detail,
-                "test" to (it.id == CalendarSync.TEST_ALARM_ID),
+                "kind" to it.kind, "end" to it.endAt,
+                "test" to CalendarSync.isTest(it.id),
             )
         }
     }

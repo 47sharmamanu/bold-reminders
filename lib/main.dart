@@ -52,6 +52,9 @@ class Bridge {
   static Future<bool> scheduleTest(int minutes) async =>
       (await _ch.invokeMethod('scheduleTest', {'minutes': minutes})) == true;
 
+  static Future<bool> scheduleWrapTest(int minutes) async =>
+      (await _ch.invokeMethod('scheduleWrapTest', {'minutes': minutes})) == true;
+
   static Future<void> cancelTest() => _ch.invokeMethod('cancelTest');
   static Future<void> clearLog() => _ch.invokeMethod('clearLog');
   static Future<void> call(String method) => _ch.invokeMethod(method);
@@ -261,24 +264,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final scheme = Theme.of(context).colorScheme;
     final titles = (a['title'] as String? ?? '').split(' + ');
     final isTest = a['test'] == true;
+    final isWrap = a['kind'] == 'wrap';
+    const wrapTeal = Color(0xFF0B4F4A);
+    final endMs = a['end'] as int?;
     return Card(
+      color: isWrap ? wrapTeal : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           SizedBox(
             width: 76,
             child: Text(fmtTime(a['at'] as int?),
-                style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w600)),
+                style: text.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w600, color: isWrap ? Colors.white : null)),
           ),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              for (final t in titles) Text(t, style: text.titleMedium),
+              if (isWrap)
+                Text('WRAP UP',
+                    style: text.labelMedium?.copyWith(
+                        color: const Color(0xFF7FE3D4), fontWeight: FontWeight.w700, letterSpacing: 1.5)),
+              for (final t in titles)
+                Text(t, style: text.titleMedium?.copyWith(color: isWrap ? Colors.white : null)),
               const SizedBox(height: 2),
               Text(
-                [if (titles.length > 1) '${titles.length} events, one alarm', a['detail'] as String? ?? '']
-                    .where((s) => s.isNotEmpty)
-                    .join(' · '),
-                style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                [
+                  if (isWrap && endMs != null && endMs > 0) 'Ends at ${fmtTime(endMs)}',
+                  if (titles.length > 1) '${titles.length} events, one alarm',
+                  a['detail'] as String? ?? '',
+                ].where((s) => s.isNotEmpty).join(' · '),
+                style: text.bodySmall?.copyWith(
+                    color: isWrap ? const Color(0xFFB7D9D5) : scheme.onSurfaceVariant),
               ),
             ]),
           ),
@@ -294,7 +310,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           else
             Padding(
               padding: const EdgeInsets.only(top: 4),
-              child: Icon(Icons.alarm, color: scheme.primary),
+              child: Icon(Icons.alarm, color: isWrap ? const Color(0xFF7FE3D4) : scheme.primary),
             ),
         ]),
       ),
@@ -389,6 +405,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     ));
   }
 
+  Future<void> _scheduleWrapTest(int minutes) async {
+    final ok = await Bridge.scheduleWrapTest(minutes);
+    await _load();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(ok
+          ? 'Test wrap-up alarm set for $minutes min from now. Lock the phone to see the teal screen.'
+          : 'Could not set the alarm: allow exact alarms above.'),
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
@@ -460,6 +487,12 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             const SizedBox(width: 8),
             OutlinedButton(onPressed: () => _scheduleTest(1), child: const Text('1 min')),
           ]),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => _scheduleWrapTest(1),
+            icon: const Icon(Icons.hourglass_bottom),
+            label: const Text('Test wrap-up alarm in 1 min'),
+          ),
           Row(children: [
             Expanded(child: _section(context, 'Log', 'Syncs, alarms rung, dismissed, missed and skipped.')),
             if (_log.isNotEmpty)

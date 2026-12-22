@@ -10,15 +10,19 @@ class AlarmReceiver : BroadcastReceiver() {
         val id = intent.getIntExtra(AlarmScheduler.EXTRA_ID, -1)
         val title = intent.getStringExtra(AlarmScheduler.EXTRA_TITLE) ?: "Reminder"
         val at = intent.getLongExtra(AlarmScheduler.EXTRA_AT, System.currentTimeMillis())
+        val kind = intent.getStringExtra(AlarmScheduler.EXTRA_KIND) ?: AlarmStore.KIND_EVENT
+        val endAt = intent.getLongExtra(AlarmScheduler.EXTRA_END, 0L)
         AlarmStore.removePending(context, id)
         // Never ring the same calendar alarm twice.
-        if (id != CalendarSync.TEST_ALARM_ID) AlarmStore.addToIdSet(context, CalendarSync.KEY_FIRED, id)
+        if (!CalendarSync.isTest(id)) AlarmStore.addToIdSet(context, CalendarSync.KEY_FIRED, id)
 
         val service = Intent(context, AlarmService::class.java)
             .setAction(AlarmService.ACTION_START)
             .putExtra(AlarmScheduler.EXTRA_ID, id)
             .putExtra(AlarmScheduler.EXTRA_TITLE, title)
             .putExtra(AlarmScheduler.EXTRA_AT, at)
+            .putExtra(AlarmScheduler.EXTRA_KIND, kind)
+            .putExtra(AlarmScheduler.EXTRA_END, endAt)
         try {
             context.startForegroundService(service)
         } catch (e: Exception) {

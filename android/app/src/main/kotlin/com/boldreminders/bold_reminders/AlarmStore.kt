@@ -12,7 +12,16 @@ import java.util.Locale
  * minute, so events at the same minute share one alarm); [at] is epoch millis;
  * [detail] holds the calendar name(s).
  */
-data class PendingAlarm(val id: Int, val title: String, val at: Long, val detail: String = "")
+data class PendingAlarm(
+    val id: Int,
+    val title: String,
+    val at: Long,
+    val detail: String = "",
+    /** [KIND_EVENT] rings at an event's start; [KIND_WRAP] rings 5 minutes before a Deep work event ends. */
+    val kind: String = AlarmStore.KIND_EVENT,
+    /** For wrap-up alarms: when the Deep work event ends (epoch millis). 0 otherwise. */
+    val endAt: Long = 0L,
+)
 
 /**
  * Small on-device store (SharedPreferences) for scheduled alarms, sync
@@ -20,6 +29,9 @@ data class PendingAlarm(val id: Int, val title: String, val at: Long, val detail
  */
 object AlarmStore {
     private const val PREFS = "bold_reminders"
+    const val KIND_EVENT = "event"
+    const val KIND_WRAP = "wrap"
+
     private const val KEY_PENDING = "pending_alarms"
     private const val KEY_LOG = "log"
     private const val MAX_LOG = 300
@@ -36,7 +48,10 @@ object AlarmStore {
         val out = mutableListOf<PendingAlarm>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            out.add(PendingAlarm(o.optInt("id"), o.optString("title"), o.optLong("at"), o.optString("detail")))
+            out.add(PendingAlarm(
+                o.optInt("id"), o.optString("title"), o.optLong("at"), o.optString("detail"),
+                o.optString("kind", KIND_EVENT).ifBlank { KIND_EVENT }, o.optLong("end", 0L),
+            ))
         }
         return out.sortedBy { it.at }
     }
@@ -58,6 +73,7 @@ object AlarmStore {
             arr.put(
                 JSONObject().put("id", it.id).put("title", it.title)
                     .put("at", it.at).put("detail", it.detail)
+                    .put("kind", it.kind).put("end", it.endAt)
             )
         }
         prefs(ctx).edit().putString(KEY_PENDING, arr.toString()).apply()

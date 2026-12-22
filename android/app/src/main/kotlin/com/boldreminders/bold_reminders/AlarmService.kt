@@ -28,7 +28,19 @@ import android.os.Vibrator
  */
 class AlarmService : Service() {
 
-    data class Ringing(val titles: List<String>, val at: Long, val startedAt: Long)
+    /**
+     * [titles] are event-start alarms; [wrapTitles] are Deep work wrap-up alarms
+     * (5 minutes before the event ends, ending at [wrapEnd]). Both can ring at once.
+     */
+    data class Ringing(
+        val titles: List<String>,
+        val at: Long,
+        val startedAt: Long,
+        val wrapTitles: List<String> = emptyList(),
+        val wrapEnd: Long = 0L,
+    ) {
+        val all: List<String> get() = wrapTitles + titles
+    }
 
     companion object {
         const val ACTION_START = "com.boldreminders.action.START"
@@ -46,6 +58,9 @@ class AlarmService : Service() {
 
         /** Set by the alarm screen so it can close itself when ringing stops. */
         @Volatile var onStopped: (() -> Unit)? = null
+
+        /** Set by the alarm screen so it can redraw when another alarm joins the one ringing. */
+        @Volatile var onChanged: (() -> Unit)? = null
 
         fun ensureChannels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -80,7 +95,9 @@ class AlarmService : Service() {
             ACTION_START -> {
                 val title = intent.getStringExtra(AlarmScheduler.EXTRA_TITLE) ?: "Reminder"
                 val at = intent.getLongExtra(AlarmScheduler.EXTRA_AT, System.currentTimeMillis())
-                start(title, at)
+                val kind = intent.getStringExtra(AlarmScheduler.EXTRA_KIND) ?: AlarmStore.KIND_EVENT
+                val endAt = intent.getLongExtra(AlarmScheduler.EXTRA_END, 0L)
+                start(title, at, kind == AlarmStore.KIND_WRAP, endAt)
             }
             ACTION_DISMISS -> onDismissed()
             else -> if (current == null) stopSelf()
@@ -88,17 +105,28 @@ class AlarmService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun start(title: String, at: Long) {
+    private fun start(title: String, at: Long, wrap: Boolean, endAt: Long) {
         ensureChannels(this)
+        val label = if (wrap) "Wrap-up: $title" else title
         val existing = current
         if (existing != null) {
-            // Two events at the same time: one alarm screen listing both.
-            current = existing.copy(titles = existing.titles + title)
+            // Another alarm while one is ringing (same minute, or the next event
+            // right after): one alarm screen listing both. Wrap-up never gets lost.
+            current = if (wrap) {
+                existing.copy(wrapTitles = existing.wrapTitles + title, wrapEnd = if (endAt > 0) endAt else existing.wrapEnd)
+            } else {
+                existing.copy(titles = existing.titles + title)
+            }
             notifyRinging()
-            AlarmStore.log(this, "fired", "Rang: $title (together with ${existing.titles.joinToString()})")
+            onChanged?.invoke()
+            AlarmStore.log(this, "fired", "Rang: $label (together with ${existing.all.joinToString()})")
             return
         }
-        current = Ringing(listOf(title), at, System.currentTimeMillis())
+        current = if (wrap) {
+            Ringing(emptyList(), at, System.currentTimeMillis(), listOf(title), endAt)
+        } else {
+            Ringing(listOf(title), at, System.currentTimeMillis())
+        }
         val notification = buildRingingNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_RINGING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
@@ -109,19 +137,19 @@ class AlarmService : Service() {
         startSound()
         startVibration()
         handler.postDelayed(timeout, RING_LIMIT_MS)
-        AlarmStore.log(this, "fired", "Rang: $title (${AlarmStore.timeText(at)})")
+        AlarmStore.log(this, "fired", "Rang: $label (${AlarmStore.timeText(at)})")
     }
 
     private fun onDismissed() {
         val r = current ?: run { stopSelf(); return }
         val secs = (System.currentTimeMillis() - r.startedAt) / 1000
-        AlarmStore.log(this, "dismissed", "Dismissed after ${secs}s: ${r.titles.joinToString()}")
+        AlarmStore.log(this, "dismissed", "Dismissed after ${secs}s: ${r.all.joinToString()}")
         finish()
     }
 
     private fun onMissed() {
         val r = current ?: return
-        AlarmStore.log(this, "missed", "Missed (rang 10 min, not dismissed): ${r.titles.joinToString()}")
+        AlarmStore.log(this, "missed", "Missed (rang 10 min, not dismissed): ${r.all.joinToString()}")
         postMissedNotification(r)
         finish()
     }
@@ -151,8 +179,14 @@ class AlarmService : Service() {
 
     private fun buildRingingNotification(): Notification {
         val r = current
-        val title = r?.titles?.joinToString(" + ") ?: "Reminder"
+        val title = r?.all?.joinToString(" + ") ?: "Reminder"
         val whenText = r?.let { AlarmStore.timeText(it.at) } ?: ""
+        val isWrap = r != null && r.wrapTitles.isNotEmpty()
+        val bodyText = if (isWrap && r != null && r.wrapEnd > 0) {
+            "Wrap up · ends at ${AlarmStore.timeText(r.wrapEnd)}"
+        } else {
+            "Alarm · $whenText"
+        }
 
         val fullScreen = PendingIntent.getActivity(
             this, 0,
@@ -170,10 +204,10 @@ class AlarmService : Service() {
             "Dismiss", dismiss
         ).build()
 
-        return Notification.Builder(this, CHANNEL_ALARM)
+        val builder = Notification.Builder(this, CHANNEL_ALARM)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
-            .setContentText("Alarm · $whenText")
+            .setContentText(bodyText)
             .setCategory(Notification.CATEGORY_ALARM)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOngoing(true)
@@ -182,7 +216,11 @@ class AlarmService : Service() {
             .setContentIntent(fullScreen)
             .setFullScreenIntent(fullScreen, true)
             .addAction(dismissAction)
-            .build()
+        if (isWrap) {
+            // Wrap-up alarms get the teal colour on the notification too.
+            builder.setColor(0xFF0B4F4A.toInt()).setColorized(true)
+        }
+        return builder.build()
     }
 
     private fun postMissedNotification(r: Ringing) {
@@ -193,7 +231,7 @@ class AlarmService : Service() {
         )
         val n = Notification.Builder(this, CHANNEL_MISSED)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("Missed alarm: ${r.titles.joinToString(" + ")}")
+            .setContentTitle("Missed alarm: ${r.all.joinToString(" + ")}")
             .setContentText("At ${AlarmStore.timeText(r.at)} · rang 10 minutes, not dismissed")
             .setCategory(Notification.CATEGORY_REMINDER)
             .setVisibility(Notification.VISIBILITY_PUBLIC)

@@ -19,7 +19,8 @@ Open the link on your Android phone, download, and install (allow "Install unkno
 - Syncs when calendar data changes, about every 15 minutes, on app open and after a restart
 - Full-screen alarm over the lock screen; heads-up banner with sound when the phone is in use
 - Rings on the alarm audio stream for up to 10 minutes, then leaves a "Missed alarm" notification
-- Home screen lists upcoming alarms; Settings holds calendars, setup checklist, test alarm and log
+- **Wrap-up alarm:** events on a calendar named "Deep work…" also ring a second, deep-teal "WRAP UP" alarm 5 minutes before they end, even when another event follows right after (events shorter than 5 minutes are skipped). If a start alarm and a wrap-up ring together, one screen shows both
+- Home screen lists upcoming alarms; Settings holds calendars, setup checklist, test alarms (event and wrap-up) and log
 
 ## How it's built
 
