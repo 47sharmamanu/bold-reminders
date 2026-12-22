@@ -70,6 +70,9 @@ jobs:
                   }
               }
           }
+          dependencies {
+              testImplementation("junit:junit:4.13.2")
+          }
           EOF
           tail -n 30 "$GRADLE"
 
@@ -86,6 +89,21 @@ jobs:
             echo "No release key secret: using the cached build key"
           fi
 
+      # The scheduling rules (AlarmPlanner) are plain Kotlin, tested on the JVM.
+      - name: Unit tests
+        run: |
+          flutter pub get
+          cd android
+          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: android/app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
+
       - name: Build APK
         env:
           BR_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -94,6 +112,10 @@ jobs:
           flutter pub get
           flutter build apk --release --build-number=${{ github.run_number }} --build-name=0.1.${{ github.run_number }}
           cp build/app/outputs/flutter-apk/app-release.apk bold-reminders.apk
+          echo "Signing certificate of this build:"
+          unzip -p bold-reminders.apk 'META-INF/*.RSA' 2>/dev/null | keytool -printcert | grep -i "SHA256" || true
+          ls -la ~/.android 2>/dev/null || echo "no ~/.android"
+          keytool -list -keystore ~/.android/debug.keystore -storepass android 2>/dev/null | tail -3 || true
 
       - name: Publish release
         if: github.ref == 'refs/heads/main'
@@ -125,3 +147,51 @@ jobs:
         with:
           name: bold-reminders-apk
           path: bold-reminders.apk
+
+  # Starts the wrap-up alarm on an emulator and captures the full-screen look.
+  # Best effort: a failure here never blocks the APK.
+  emulator:
+    needs: build
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bold-reminders-apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run wrap-up alarm on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash .github/emulator/wrapup.sh bold-reminders.apk shots
+
+      - name: Attach screenshots to the test release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls shots || exit 0
+          gh release upload "test-${{ github.run_number }}" shots/* --clobber
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-shots
+          path: shots
+          if-no-files-found: ignore

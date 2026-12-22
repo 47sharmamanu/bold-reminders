@@ -58,17 +58,17 @@ object AlarmScheduler {
     fun restoreAll(ctx: Context, reason: String) {
         val now = System.currentTimeMillis()
         var restored = 0
-        AlarmStore.pending(ctx).forEach { a ->
-            if (a.at > now) {
-                if (schedule(ctx, a.id, a.title, a.at, a.detail, a.kind, a.endAt)) restored++
-            } else {
-                AlarmStore.removePending(ctx, a.id)
-                if (!CalendarSync.isTest(a.id)) AlarmStore.addToIdSet(ctx, CalendarSync.KEY_FIRED, a.id)
-                AlarmStore.log(
-                    ctx, "missed",
-                    "${a.title} (${AlarmStore.timeText(a.at)}) did not ring: phone was off or restarting"
-                )
-            }
+        val r = AlarmPlanner.restore(AlarmStore.pending(ctx), now)
+        r.reschedule.forEach { a ->
+            if (schedule(ctx, a.id, a.title, a.at, a.detail, a.kind, a.endAt)) restored++
+        }
+        r.missed.forEach { a ->
+            AlarmStore.removePending(ctx, a.id)
+            if (!CalendarSync.isTest(a.id)) AlarmStore.addToIdSet(ctx, CalendarSync.KEY_FIRED, a.id)
+            AlarmStore.log(
+                ctx, "missed",
+                "${a.title} (${AlarmStore.timeText(a.at)}) did not ring: phone was off or restarting"
+            )
         }
         AlarmStore.log(ctx, "sync", "Alarms restored after $reason: $restored")
     }

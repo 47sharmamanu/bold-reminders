@@ -30,8 +30,7 @@ object CalendarSync {
     const val TEST_WRAP_ID = 2
     fun isTest(id: Int) = id == TEST_ALARM_ID || id == TEST_WRAP_ID
     private const val WINDOW_MS = 48 * 60 * 60 * 1000L
-    private const val LATE_LIMIT_MS = 5 * 60 * 1000L
-    const val WRAP_BEFORE_MS = 5 * 60 * 1000L
+    const val WRAP_BEFORE_MS = AlarmPlanner.WRAP_BEFORE_MS
     private const val LOOKBACK_MS = 60 * 60 * 1000L
     private const val KEEP_IDS_MS = 3 * 24 * 60 * 60 * 1000L
 
@@ -115,13 +114,6 @@ object CalendarSync {
 
     // ---------- sync ----------
 
-    private data class Inst(
-        val begin: Long, val end: Long, val title: String, val calName: String, val key: String
-    ) {
-        /** Events on a "Deep work" calendar get a wrap-up alarm before they end. */
-        val isDeepWork: Boolean get() = calName.lowercase().contains("deep work")
-    }
-
     @Synchronized
     fun sync(ctx: Context, trigger: String): Summary {
         val now = System.currentTimeMillis()
@@ -141,74 +133,23 @@ object CalendarSync {
         val fired = AlarmStore.idSet(ctx, KEY_FIRED)
         val seen = AlarmStore.idSet(ctx, KEY_SEEN)
 
-        // One alarm per start minute, duplicates merged.
-        val groups = instances
-            .distinctBy { it.key }
-            .groupBy { (it.begin / 60_000L).toInt() }
+        val plan = AlarmPlanner.plan(instances, now, fired, seen, AlarmStore::timeText)
+        val wanted = plan.wanted
+        val skipped = plan.skippedLogs.size
+        plan.skippedLogs.forEach { AlarmStore.log(ctx, "skipped", it) }
+        seen.addAll(plan.seen)
 
-        val wanted = mutableMapOf<Int, PendingAlarm>()
-        var skipped = 0
-
-        // Decides whether an alarm due at [at] is wanted: on time, a little late
-        // (rings now, once), or too late (skipped and logged once).
-        fun consider(id: Int, at: Long, title: String, detail: String, kind: String, endAt: Long, what: String) {
-            if (id in fired) return
-            when {
-                at >= now -> wanted[id] = PendingAlarm(id, title, at, detail, kind, endAt)
-                at >= now - LATE_LIMIT_MS -> {
-                    // Arrived a little late: ring now (once).
-                    wanted[id] = PendingAlarm(id, title, now + 3_000L, detail, kind, endAt)
-                }
-                id !in seen -> {
-                    skipped++
-                    seen.add(id)
-                    val late = (now - at) / 60_000L
-                    AlarmStore.log(ctx, "skipped", "Not rung, arrived $late min late: $what$title (${AlarmStore.timeText(at)})")
-                }
-            }
-        }
-
-        for ((id, items) in groups) {
-            val begin = items.first().begin
-            val title = items.map { it.title }.distinct().joinToString(" + ")
-            val detail = items.map { it.calName }.distinct().joinToString(", ")
-            consider(id, begin, title, detail, AlarmStore.KIND_EVENT, 0L, "")
-        }
-
-        // Wrap-up alarms: one per minute, Deep work events only, never for
-        // events too short to have a "5 minutes before the end".
-        val wrapGroups = instances
-            .filter { it.isDeepWork && it.end - WRAP_BEFORE_MS > it.begin }
-            .distinctBy { it.key }
-            .groupBy { -(((it.end - WRAP_BEFORE_MS) / 60_000L).toInt()) }
-        for ((id, items) in wrapGroups) {
-            val endAt = items.minOf { it.end }
-            val wrapAt = endAt - WRAP_BEFORE_MS
-            val title = items.map { it.title }.distinct().joinToString(" + ")
-            val detail = items.map { it.calName }.distinct().joinToString(", ")
-            consider(id, wrapAt, title, detail, AlarmStore.KIND_WRAP, endAt, "wrap-up: ")
-        }
-
-        // Diff against what is scheduled (the test alarm is left alone).
+        // Diff against what is scheduled (the test alarms are left alone).
         val current = AlarmStore.pending(ctx).filter { !isTest(it.id) }.associateBy { it.id }
-        var cancelled = 0
-        for ((id, a) in current) {
-            if (id !in wanted) {
-                AlarmScheduler.cancel(ctx, id)
-                cancelled++
-                if (a.at > now) AlarmStore.log(ctx, "sync", "Alarm removed: ${a.title} (${AlarmStore.timeText(a.at)})")
-            }
+        val diff = AlarmPlanner.diff(current, wanted)
+        for (a in diff.cancel) {
+            AlarmScheduler.cancel(ctx, a.id)
+            if (a.at > now) AlarmStore.log(ctx, "sync", "Alarm removed: ${a.title} (${AlarmStore.timeText(a.at)})")
         }
+        val cancelled = diff.cancel.size
         var added = 0
-        for ((id, a) in wanted) {
-            val existing = current[id]
-            // Same minute, same titles -> leave it. (A late "ring now" alarm keeps its first time.)
-            if (existing == null || existing.title != a.title || existing.detail != a.detail ||
-                existing.kind != a.kind || existing.endAt != a.endAt
-            ) {
-                if (AlarmScheduler.schedule(ctx, id, a.title, a.at, a.detail, a.kind, a.endAt) && existing == null) added++
-            }
-            seen.add(id)
+        for (a in diff.schedule) {
+            if (AlarmScheduler.schedule(ctx, a.id, a.title, a.at, a.detail, a.kind, a.endAt) && current[a.id] == null) added++
         }
 
         // Prune old bookkeeping.
@@ -230,13 +171,13 @@ object CalendarSync {
 
     private fun readInstances(
         ctx: Context, from: Long, to: Long, calIds: Set<Long>, calNames: Map<Long, String>
-    ): List<Inst> {
+    ): List<AlarmPlanner.Inst> {
         val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
             ContentUris.appendId(it, from)
             ContentUris.appendId(it, to)
         }.build()
         val selection = "$I_CAL_ID IN (${calIds.joinToString(",")})"
-        val out = mutableListOf<Inst>()
+        val out = mutableListOf<AlarmPlanner.Inst>()
         ctx.contentResolver.query(
             uri,
             arrayOf(I_EVENT_ID, I_BEGIN, I_TITLE, I_CAL_ID, I_ALL_DAY, I_STATUS, I_SELF_STATUS, I_UID, I_END),
@@ -253,7 +194,7 @@ object CalendarSync {
                 val calName = calNames[c.getLong(3)] ?: ""
                 val uid = c.getString(7)
                 val key = if (!uid.isNullOrBlank()) "$uid|$begin" else "$title|$begin"
-                out.add(Inst(begin, end, title, calName, key))
+                out.add(AlarmPlanner.Inst(begin, end, title, calName, key))
             }
         }
         return out
