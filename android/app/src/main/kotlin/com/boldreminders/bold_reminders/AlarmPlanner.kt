@@ -13,15 +13,13 @@ import kotlin.math.abs
  */
 object AlarmPlanner {
     const val LATE_LIMIT_MS = 5 * 60 * 1000L
-    const val WRAP_BEFORE_MS = 5 * 60 * 1000L
+    const val DEFAULT_WRAP_MINUTES = 5
     private const val MINUTE_MS = 60_000L
 
     data class Inst(
-        val begin: Long, val end: Long, val title: String, val calName: String, val key: String
-    ) {
-        /** Events on a "Deep work" calendar get a wrap-up alarm before they end. */
-        val isDeepWork: Boolean get() = calName.lowercase().contains("deep work")
-    }
+        val begin: Long, val end: Long, val title: String, val calName: String, val key: String,
+        val calId: Long = 0L,
+    )
 
     data class Plan(
         /** Alarms that should exist now, by id. */
@@ -33,13 +31,22 @@ object AlarmPlanner {
     )
 
     fun startId(begin: Long): Int = (begin / MINUTE_MS).toInt()
-    fun wrapId(end: Long): Int = -(((end - WRAP_BEFORE_MS) / MINUTE_MS).toInt())
+    /** Id of the wrap-up alarm that rings [minutes] before [end]. */
+    fun wrapId(end: Long, minutes: Int = DEFAULT_WRAP_MINUTES): Int =
+        -(((end - minutes * MINUTE_MS) / MINUTE_MS).toInt())
 
+    /**
+     * [startCals]: calendars whose events ring at their start.
+     * [wrapMinutes]: calendars that also get a wrap-up alarm, and how many minutes
+     * before the end it rings (0 or missing = off). The two are independent.
+     */
     fun plan(
         instances: List<Inst>,
         now: Long,
         fired: Set<Int>,
         seenBefore: Set<Int>,
+        startCals: Set<Long>,
+        wrapMinutes: Map<Long, Int>,
         timeText: (Long) -> String = { it.toString() },
     ): Plan {
         val wanted = mutableMapOf<Int, PendingAlarm>()
@@ -62,7 +69,8 @@ object AlarmPlanner {
         }
 
         // One start alarm per start minute, duplicates (same event on two calendars) merged.
-        instances.distinctBy { it.key }.groupBy { startId(it.begin) }.forEach { (id, items) ->
+        instances.filter { it.calId in startCals }
+            .distinctBy { it.key }.groupBy { startId(it.begin) }.forEach { (id, items) ->
             consider(
                 id, items.first().begin,
                 items.map { it.title }.distinct().joinToString(" + "),
@@ -71,16 +79,18 @@ object AlarmPlanner {
             )
         }
 
-        // One wrap-up alarm per minute, Deep work events only, and none for
-        // events too short to have a "5 minutes before the end".
+        // One wrap-up alarm per minute, only on calendars switched on for it, and
+        // none for events too short to have a "N minutes before the end".
         instances
-            .filter { it.isDeepWork && it.end - WRAP_BEFORE_MS > it.begin }
+            .filter { (wrapMinutes[it.calId] ?: 0) > 0 }
+            .filter { it.end - wrapMinutes.getValue(it.calId) * MINUTE_MS > it.begin }
             .distinctBy { it.key }
-            .groupBy { wrapId(it.end) }
+            .groupBy { wrapId(it.end, wrapMinutes.getValue(it.calId)) }
             .forEach { (id, items) ->
                 val endAt = items.minOf { it.end }
+                val before = wrapMinutes.getValue(items.first().calId)
                 consider(
-                    id, endAt - WRAP_BEFORE_MS,
+                    id, endAt - before * MINUTE_MS,
                     items.map { it.title }.distinct().joinToString(" + "),
                     items.map { it.calName }.distinct().joinToString(", "),
                     AlarmStore.KIND_WRAP, endAt, "wrap-up: "

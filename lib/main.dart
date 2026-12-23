@@ -49,6 +49,10 @@ class Bridge {
 
   static Future<void> setCalendars(List<int> ids) => _ch.invokeMethod('setCalendars', {'ids': ids});
 
+  /// Wrap-up alarm per calendar: {calendar id: minutes before the event ends}, 0 = off.
+  static Future<void> setWrap(Map<int, int> minutes) =>
+      _ch.invokeMethod('setWrap', {'minutes': minutes.map((k, v) => MapEntry(k.toString(), v))});
+
   static Future<bool> scheduleTest(int minutes) async =>
       (await _ch.invokeMethod('scheduleTest', {'minutes': minutes})) == true;
 
@@ -347,6 +351,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   List<Map<String, dynamic>> _calendars = [];
   List<Map<String, dynamic>> _log = [];
   Set<int> _selected = {};
+  Map<int, int> _wrap = {}; // calendar id -> minutes before the end (0 = off)
   Timer? _timer;
 
   @override
@@ -382,9 +387,52 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         if (cals != null) {
           _calendars = cals;
           _selected = cals.where((c) => c['selected'] == true).map((c) => (c['id'] as num).toInt()).toSet();
+          _wrap = {for (final c in cals) (c['id'] as num).toInt(): (c['wrapMinutes'] as num?)?.toInt() ?? 0};
         }
       });
     } catch (_) {}
+  }
+
+  static const _wrapChoices = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60];
+
+  Future<void> _setWrap(int id, int minutes) async {
+    setState(() => _wrap[id] = minutes);
+    await Bridge.setWrap(_wrap);
+    await Bridge.sync('calendars changed');
+    await _load(withCalendars: true);
+  }
+
+  Widget _wrapTile(Map<String, dynamic> c) {
+    final id = (c['id'] as num).toInt();
+    final minutes = _wrap[id] ?? 0;
+    final on = minutes > 0;
+    return ListTile(
+      dense: true,
+      leading: CircleAvatar(
+        radius: 7,
+        backgroundColor: Color((c['color'] as num?)?.toInt() ?? 0xFF888888).withAlpha(255),
+      ),
+      title: Text(c['name'] as String? ?? ''),
+      subtitle: Text(on ? 'Rings $minutes min before each event ends' : 'Off'),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        if (on)
+          DropdownButton<int>(
+            value: _wrapChoices.contains(minutes) ? minutes : null,
+            hint: Text('$minutes min'),
+            underline: const SizedBox.shrink(),
+            items: [
+              for (final m in _wrapChoices) DropdownMenuItem(value: m, child: Text('$m min')),
+            ],
+            onChanged: (v) {
+              if (v != null) _setWrap(id, v);
+            },
+          ),
+        Switch(
+          value: on,
+          onChanged: (v) => _setWrap(id, v ? 5 : 0),
+        ),
+      ]),
+    );
   }
 
   Future<void> _toggle(int id, bool on) async {
@@ -465,6 +513,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   ),
               ]),
             ),
+          _section(context, 'Wrap-up alarm',
+              'A second, teal alarm shortly before an event ends, so you can wrap up. Pick the calendars and how many minutes before the end. It rings even if another event follows, and works for calendars not ticked above.'),
+          if (calendarAllowed && _calendars.isNotEmpty)
+            Card(child: Column(children: [for (final c in _calendars) _wrapTile(c)])),
           _section(context, 'Setup checklist', null),
           _check('Calendar access', _status['calendar'], 'requestCalendar', 'Needed to read your events.'),
           _check('Notifications allowed', _status['notifications'], 'requestNotifications',

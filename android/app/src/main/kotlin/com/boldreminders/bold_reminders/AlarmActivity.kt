@@ -110,7 +110,8 @@ class AlarmActivity : Activity() {
         }
         if (wrap && r.wrapEnd > 0) {
             root.addView(TextView(this).apply {
-                text = "Ends at ${AlarmStore.timeText(r.wrapEnd)}, in 5 minutes"
+                val left = ((r.wrapEnd - System.currentTimeMillis() + 59_999L) / 60_000L).coerceAtLeast(1L)
+                text = "Ends at ${AlarmStore.timeText(r.wrapEnd)}, in $left minute${if (left == 1L) "" else "s"}"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 gravity = Gravity.CENTER

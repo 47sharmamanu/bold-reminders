@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.CalendarContract
+import org.json.JSONObject
 import kotlin.math.abs
 
 /**
@@ -20,8 +21,8 @@ import kotlin.math.abs
  *  - moved event -> old alarm cancelled, new one created
  *  - event first seen more than 5 minutes after its start -> skipped and logged
  *  - an alarm that already rang is never rescheduled
- *  - Deep work wrap-up: events on a calendar named "Deep work…" also get a second
- *    alarm [WRAP_BEFORE_MS] before they end, even when another event follows right
+ *  - Wrap-up: events on calendars switched on for it (Settings; default: calendars
+ *    named "Deep work…", 5 minutes) also get a second alarm before they end, even when another event follows right
  *    after. Its id is the negative of its minute, so it never clashes with a
  *    start alarm, and the fired / seen bookkeeping works the same way.
  */
@@ -30,7 +31,8 @@ object CalendarSync {
     const val TEST_WRAP_ID = 2
     fun isTest(id: Int) = id == TEST_ALARM_ID || id == TEST_WRAP_ID
     private const val WINDOW_MS = 48 * 60 * 60 * 1000L
-    const val WRAP_BEFORE_MS = AlarmPlanner.WRAP_BEFORE_MS
+    private const val KEY_WRAP = "wrap_minutes"
+    private const val KEY_WRAP_CHOSEN = "wrap_chosen"
     private const val LOOKBACK_MS = 60 * 60 * 1000L
     private const val KEEP_IDS_MS = 3 * 24 * 60 * 60 * 1000L
 
@@ -102,6 +104,34 @@ object CalendarSync {
         }.map { it.id }.toSet()
     }
 
+    /**
+     * Calendars that also get a wrap-up alarm, with minutes before the event ends.
+     * Until the user changes it in Settings, the default is every calendar named
+     * "Deep work…", 5 minutes before the end.
+     */
+    fun wrapMinutes(ctx: Context): Map<Long, Int> {
+        val p = AlarmStore.prefs(ctx)
+        if (p.getBoolean(KEY_WRAP_CHOSEN, false)) {
+            val o = try { JSONObject(p.getString(KEY_WRAP, "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+            val out = mutableMapOf<Long, Int>()
+            for (k in o.keys()) {
+                val id = k.toLongOrNull() ?: continue
+                val m = o.optInt(k, 0)
+                if (m > 0) out[id] = m
+            }
+            return out
+        }
+        return calendars(ctx)
+            .filter { it.name.lowercase().contains("deep work") }
+            .associate { it.id to AlarmPlanner.DEFAULT_WRAP_MINUTES }
+    }
+
+    fun setWrapMinutes(ctx: Context, minutes: Map<Long, Int>) {
+        val o = JSONObject()
+        minutes.forEach { (id, m) -> if (m > 0) o.put(id.toString(), m) }
+        AlarmStore.prefs(ctx).edit().putBoolean(KEY_WRAP_CHOSEN, true).putString(KEY_WRAP, o.toString()).apply()
+    }
+
     fun setSelected(ctx: Context, ids: Set<Long>) {
         AlarmStore.prefs(ctx).edit()
             .putBoolean(KEY_CHOSEN, true)
@@ -128,12 +158,14 @@ object CalendarSync {
 
         val calIds = selectedIds(ctx)
         val calNames = calendars(ctx).associate { it.id to it.name }
-        val instances = if (calIds.isEmpty()) emptyList() else readInstances(ctx, now - LOOKBACK_MS, now + WINDOW_MS, calIds, calNames)
+        val wrap = wrapMinutes(ctx)
+        val readIds = calIds + wrap.keys
+        val instances = if (readIds.isEmpty()) emptyList() else readInstances(ctx, now - LOOKBACK_MS, now + WINDOW_MS, readIds, calNames)
 
         val fired = AlarmStore.idSet(ctx, KEY_FIRED)
         val seen = AlarmStore.idSet(ctx, KEY_SEEN)
 
-        val plan = AlarmPlanner.plan(instances, now, fired, seen, AlarmStore::timeText)
+        val plan = AlarmPlanner.plan(instances, now, fired, seen, calIds, wrap, AlarmStore::timeText)
         val wanted = plan.wanted
         val skipped = plan.skippedLogs.size
         plan.skippedLogs.forEach { AlarmStore.log(ctx, "skipped", it) }
@@ -194,7 +226,7 @@ object CalendarSync {
                 val calName = calNames[c.getLong(3)] ?: ""
                 val uid = c.getString(7)
                 val key = if (!uid.isNullOrBlank()) "$uid|$begin" else "$title|$begin"
-                out.add(AlarmPlanner.Inst(begin, end, title, calName, key))
+                out.add(AlarmPlanner.Inst(begin, end, title, calName, key, c.getLong(3)))
             }
         }
         return out

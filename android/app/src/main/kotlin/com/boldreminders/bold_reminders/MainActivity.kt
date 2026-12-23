@@ -57,12 +57,25 @@ class MainActivity : FlutterActivity() {
                     }
                     "calendars" -> {
                         val selected = CalendarSync.selectedIds(this)
+                        val wrap = CalendarSync.wrapMinutes(this)
                         result.success(CalendarSync.calendars(this).map {
                             mapOf(
                                 "id" to it.id, "name" to it.name, "account" to it.account,
                                 "color" to it.color, "selected" to (it.id in selected),
+                                "wrapMinutes" to (wrap[it.id] ?: 0),
                             )
                         })
+                    }
+                    "setWrap" -> {
+                        // {calendarId: minutes before the end}; 0 = off
+                        val raw = call.argument<Map<String, Any>>("minutes") ?: emptyMap()
+                        val minutes = raw.mapNotNull { (k, v) ->
+                            val id = k.toLongOrNull() ?: return@mapNotNull null
+                            id to (v as Number).toInt()
+                        }.toMap()
+                        CalendarSync.setWrapMinutes(this, minutes)
+                        AlarmStore.log(this, "sync", "Wrap-up calendars changed: ${minutes.count { it.value > 0 }} on")
+                        result.success(null)
                     }
                     "setCalendars" -> {
                         val ids = (call.argument<List<Any>>("ids") ?: emptyList())
@@ -83,7 +96,7 @@ class MainActivity : FlutterActivity() {
                         val at = System.currentTimeMillis() + minutes * 60_000L
                         val ok = AlarmScheduler.schedule(
                             this, CalendarSync.TEST_WRAP_ID, "Deep work (test)", at, "Test",
-                            AlarmStore.KIND_WRAP, at + CalendarSync.WRAP_BEFORE_MS
+                            AlarmStore.KIND_WRAP, at + AlarmPlanner.DEFAULT_WRAP_MINUTES * 60_000L
                         )
                         if (ok) AlarmStore.log(this, "sync", "Test wrap-up alarm scheduled for ${AlarmStore.timeText(at)}")
                         result.success(ok)
