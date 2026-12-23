@@ -2,14 +2,14 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk
+  group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -70,6 +70,9 @@ jobs:
                   }
               }
           }
+          dependencies {
+              testImplementation("junit:junit:4.13.2")
+          }
           EOF
           tail -n 30 "$GRADLE"
 
@@ -83,8 +86,23 @@ jobs:
             echo "BR_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "Using release key from secrets"
           else
-            echo "No release key secret: using the cached build key"
+            echo "::warning::No permanent signing key set (secret ANDROID_KEYSTORE_BASE64). This build uses a temporary key, so it may not install over earlier builds."
           fi
+
+      # The scheduling rules (AlarmPlanner) are plain Kotlin, tested on the JVM.
+      - name: Unit tests
+        run: |
+          flutter pub get
+          cd android
+          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: android/app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
 
       - name: Build APK
         env:
@@ -94,8 +112,13 @@ jobs:
           flutter pub get
           flutter build apk --release --build-number=${{ github.run_number }} --build-name=0.1.${{ github.run_number }}
           cp build/app/outputs/flutter-apk/app-release.apk bold-reminders.apk
+          # Print the public fingerprint of the signing key (safe to show), so
+          # every build can be checked against the others.
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs bold-reminders.apk | grep -i "SHA-256" || true
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -105,7 +128,70 @@ jobs:
             --notes "Automatic build from commit ${GITHUB_SHA::7}. Install bold-reminders.apk on your phone." \
             --latest
 
+      # Branch builds are test builds: a pre-release that is never "latest", so
+      # the download link in the README keeps pointing at the working build.
+      - name: Publish test build
+        if: github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="test-${{ github.run_number }}"
+          cp bold-reminders.apk bold-reminders-test.apk
+          gh release create "$TAG" bold-reminders-test.apk \
+            --target "$GITHUB_SHA" \
+            --prerelease --latest=false \
+            --title "TEST BUILD 0.1.${{ github.run_number }} (${GITHUB_REF_NAME})" \
+            --notes "Test build from branch ${GITHUB_REF_NAME}, commit ${GITHUB_SHA::7}. Not the main release: try it, then merge the pull request to publish it."
+
       - uses: actions/upload-artifact@v4
         with:
           name: bold-reminders-apk
           path: bold-reminders.apk
+
+  # Starts the wrap-up alarm on an emulator and captures the full-screen look.
+  # Best effort: a failure here never blocks the APK.
+  emulator:
+    needs: build
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bold-reminders-apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run wrap-up alarm on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash .github/emulator/wrapup.sh bold-reminders.apk shots
+
+      - name: Attach screenshots to the test release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls shots || exit 0
+          gh release upload "test-${{ github.run_number }}" shots/* --clobber
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-shots
+          path: shots
+          if-no-files-found: ignore

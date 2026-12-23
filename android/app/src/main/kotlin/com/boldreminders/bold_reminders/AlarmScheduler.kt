@@ -14,6 +14,8 @@ object AlarmScheduler {
     const val EXTRA_ID = "alarm_id"
     const val EXTRA_TITLE = "alarm_title"
     const val EXTRA_AT = "alarm_at"
+    const val EXTRA_KIND = "alarm_kind"
+    const val EXTRA_END = "alarm_end"
 
     fun canScheduleExact(ctx: Context): Boolean {
         val am = ctx.getSystemService(AlarmManager::class.java)
@@ -21,22 +23,28 @@ object AlarmScheduler {
     }
 
     /** Returns true if the alarm was scheduled. */
-    fun schedule(ctx: Context, id: Int, title: String, at: Long, detail: String = ""): Boolean {
+    fun schedule(
+        ctx: Context, id: Int, title: String, at: Long, detail: String = "",
+        kind: String = AlarmStore.KIND_EVENT, endAt: Long = 0L,
+    ): Boolean {
         if (!canScheduleExact(ctx)) {
             AlarmStore.log(ctx, "error", "Could not schedule \"$title\": exact alarms not allowed")
             return false
         }
         val am = ctx.getSystemService(AlarmManager::class.java)
         val info = AlarmManager.AlarmClockInfo(at, showIntent(ctx))
-        am.setAlarmClock(info, firePendingIntent(ctx, id, title, at))
-        AlarmStore.putPending(ctx, PendingAlarm(id, title, at, detail))
+        am.setAlarmClock(info, firePendingIntent(ctx, id, title, at, kind, endAt))
+        AlarmStore.putPending(ctx, PendingAlarm(id, title, at, detail, kind, endAt))
         return true
     }
 
     fun cancel(ctx: Context, id: Int) {
         val am = ctx.getSystemService(AlarmManager::class.java)
         val existing = AlarmStore.pending(ctx).firstOrNull { it.id == id }
-        val pi = firePendingIntent(ctx, id, existing?.title ?: "", existing?.at ?: 0L)
+        val pi = firePendingIntent(
+            ctx, id, existing?.title ?: "", existing?.at ?: 0L,
+            existing?.kind ?: AlarmStore.KIND_EVENT, existing?.endAt ?: 0L
+        )
         am.cancel(pi)
         pi.cancel()
         AlarmStore.removePending(ctx, id)
@@ -50,17 +58,17 @@ object AlarmScheduler {
     fun restoreAll(ctx: Context, reason: String) {
         val now = System.currentTimeMillis()
         var restored = 0
-        AlarmStore.pending(ctx).forEach { a ->
-            if (a.at > now) {
-                if (schedule(ctx, a.id, a.title, a.at, a.detail)) restored++
-            } else {
-                AlarmStore.removePending(ctx, a.id)
-                if (a.id != CalendarSync.TEST_ALARM_ID) AlarmStore.addToIdSet(ctx, CalendarSync.KEY_FIRED, a.id)
-                AlarmStore.log(
-                    ctx, "missed",
-                    "${a.title} (${AlarmStore.timeText(a.at)}) did not ring: phone was off or restarting"
-                )
-            }
+        val r = AlarmPlanner.restore(AlarmStore.pending(ctx), now)
+        r.reschedule.forEach { a ->
+            if (schedule(ctx, a.id, a.title, a.at, a.detail, a.kind, a.endAt)) restored++
+        }
+        r.missed.forEach { a ->
+            AlarmStore.removePending(ctx, a.id)
+            if (!CalendarSync.isTest(a.id)) AlarmStore.addToIdSet(ctx, CalendarSync.KEY_FIRED, a.id)
+            AlarmStore.log(
+                ctx, "missed",
+                "${a.title} (${AlarmStore.timeText(a.at)}) did not ring: phone was off or restarting"
+            )
         }
         AlarmStore.log(ctx, "sync", "Alarms restored after $reason: $restored")
     }
@@ -70,12 +78,17 @@ object AlarmScheduler {
         return AlarmStore.pending(ctx).firstOrNull { it.at > now }
     }
 
-    private fun firePendingIntent(ctx: Context, id: Int, title: String, at: Long): PendingIntent {
+    private fun firePendingIntent(
+        ctx: Context, id: Int, title: String, at: Long,
+        kind: String = AlarmStore.KIND_EVENT, endAt: Long = 0L,
+    ): PendingIntent {
         val intent = Intent(ctx, AlarmReceiver::class.java)
             .setAction("com.boldreminders.ALARM_$id")
             .putExtra(EXTRA_ID, id)
             .putExtra(EXTRA_TITLE, title)
             .putExtra(EXTRA_AT, at)
+            .putExtra(EXTRA_KIND, kind)
+            .putExtra(EXTRA_END, endAt)
         return PendingIntent.getBroadcast(
             ctx, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

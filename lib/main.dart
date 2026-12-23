@@ -49,8 +49,15 @@ class Bridge {
 
   static Future<void> setCalendars(List<int> ids) => _ch.invokeMethod('setCalendars', {'ids': ids});
 
+  /// Wrap-up alarm per calendar: {calendar id: minutes before the event ends}, 0 = off.
+  static Future<void> setWrap(Map<int, int> minutes) =>
+      _ch.invokeMethod('setWrap', {'minutes': minutes.map((k, v) => MapEntry(k.toString(), v))});
+
   static Future<bool> scheduleTest(int minutes) async =>
       (await _ch.invokeMethod('scheduleTest', {'minutes': minutes})) == true;
+
+  static Future<bool> scheduleWrapTest(int minutes) async =>
+      (await _ch.invokeMethod('scheduleWrapTest', {'minutes': minutes})) == true;
 
   static Future<void> cancelTest() => _ch.invokeMethod('cancelTest');
   static Future<void> clearLog() => _ch.invokeMethod('clearLog');
@@ -261,24 +268,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final scheme = Theme.of(context).colorScheme;
     final titles = (a['title'] as String? ?? '').split(' + ');
     final isTest = a['test'] == true;
+    final isWrap = a['kind'] == 'wrap';
+    const wrapTeal = Color(0xFF0B4F4A);
+    final endMs = a['end'] as int?;
     return Card(
+      color: isWrap ? wrapTeal : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           SizedBox(
             width: 76,
             child: Text(fmtTime(a['at'] as int?),
-                style: text.headlineSmall?.copyWith(fontWeight: FontWeight.w600)),
+                style: text.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w600, color: isWrap ? Colors.white : null)),
           ),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              for (final t in titles) Text(t, style: text.titleMedium),
+              if (isWrap)
+                Text('WRAP UP',
+                    style: text.labelMedium?.copyWith(
+                        color: const Color(0xFF7FE3D4), fontWeight: FontWeight.w700, letterSpacing: 1.5)),
+              for (final t in titles)
+                Text(t, style: text.titleMedium?.copyWith(color: isWrap ? Colors.white : null)),
               const SizedBox(height: 2),
               Text(
-                [if (titles.length > 1) '${titles.length} events, one alarm', a['detail'] as String? ?? '']
-                    .where((s) => s.isNotEmpty)
-                    .join(' · '),
-                style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                [
+                  if (isWrap && endMs != null && endMs > 0) 'Ends at ${fmtTime(endMs)}',
+                  if (titles.length > 1) '${titles.length} events, one alarm',
+                  a['detail'] as String? ?? '',
+                ].where((s) => s.isNotEmpty).join(' · '),
+                style: text.bodySmall?.copyWith(
+                    color: isWrap ? const Color(0xFFB7D9D5) : scheme.onSurfaceVariant),
               ),
             ]),
           ),
@@ -294,7 +314,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           else
             Padding(
               padding: const EdgeInsets.only(top: 4),
-              child: Icon(Icons.alarm, color: scheme.primary),
+              child: Icon(Icons.alarm, color: isWrap ? const Color(0xFF7FE3D4) : scheme.primary),
             ),
         ]),
       ),
@@ -331,6 +351,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   List<Map<String, dynamic>> _calendars = [];
   List<Map<String, dynamic>> _log = [];
   Set<int> _selected = {};
+  Map<int, int> _wrap = {}; // calendar id -> minutes before the end (0 = off)
   Timer? _timer;
 
   @override
@@ -366,9 +387,52 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         if (cals != null) {
           _calendars = cals;
           _selected = cals.where((c) => c['selected'] == true).map((c) => (c['id'] as num).toInt()).toSet();
+          _wrap = {for (final c in cals) (c['id'] as num).toInt(): (c['wrapMinutes'] as num?)?.toInt() ?? 0};
         }
       });
     } catch (_) {}
+  }
+
+  static const _wrapChoices = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60];
+
+  Future<void> _setWrap(int id, int minutes) async {
+    setState(() => _wrap[id] = minutes);
+    await Bridge.setWrap(_wrap);
+    await Bridge.sync('calendars changed');
+    await _load(withCalendars: true);
+  }
+
+  Widget _wrapTile(Map<String, dynamic> c) {
+    final id = (c['id'] as num).toInt();
+    final minutes = _wrap[id] ?? 0;
+    final on = minutes > 0;
+    return ListTile(
+      dense: true,
+      leading: CircleAvatar(
+        radius: 7,
+        backgroundColor: Color((c['color'] as num?)?.toInt() ?? 0xFF888888).withAlpha(255),
+      ),
+      title: Text(c['name'] as String? ?? ''),
+      subtitle: Text(on ? 'Rings $minutes min before each event ends' : 'Off'),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        if (on)
+          DropdownButton<int>(
+            value: _wrapChoices.contains(minutes) ? minutes : null,
+            hint: Text('$minutes min'),
+            underline: const SizedBox.shrink(),
+            items: [
+              for (final m in _wrapChoices) DropdownMenuItem(value: m, child: Text('$m min')),
+            ],
+            onChanged: (v) {
+              if (v != null) _setWrap(id, v);
+            },
+          ),
+        Switch(
+          value: on,
+          onChanged: (v) => _setWrap(id, v ? 5 : 0),
+        ),
+      ]),
+    );
   }
 
   Future<void> _toggle(int id, bool on) async {
@@ -385,6 +449,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text(ok
           ? 'Test alarm set for $minutes min from now. Lock the phone to see the full screen.'
+          : 'Could not set the alarm: allow exact alarms above.'),
+    ));
+  }
+
+  Future<void> _scheduleWrapTest(int minutes) async {
+    final ok = await Bridge.scheduleWrapTest(minutes);
+    await _load();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(ok
+          ? 'Test wrap-up alarm set for $minutes min from now. Lock the phone to see the teal screen.'
           : 'Could not set the alarm: allow exact alarms above.'),
     ));
   }
@@ -438,6 +513,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   ),
               ]),
             ),
+          _section(context, 'Wrap-up alarm',
+              'A second, teal alarm shortly before an event ends, so you can wrap up. Pick the calendars and how many minutes before the end. It rings even if another event follows, and works for calendars not ticked above.'),
+          if (calendarAllowed && _calendars.isNotEmpty)
+            Card(child: Column(children: [for (final c in _calendars) _wrapTile(c)])),
           _section(context, 'Setup checklist', null),
           _check('Calendar access', _status['calendar'], 'requestCalendar', 'Needed to read your events.'),
           _check('Notifications allowed', _status['notifications'], 'requestNotifications',
@@ -460,6 +539,12 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             const SizedBox(width: 8),
             OutlinedButton(onPressed: () => _scheduleTest(1), child: const Text('1 min')),
           ]),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => _scheduleWrapTest(1),
+            icon: const Icon(Icons.hourglass_bottom),
+            label: const Text('Test wrap-up alarm in 1 min'),
+          ),
           Row(children: [
             Expanded(child: _section(context, 'Log', 'Syncs, alarms rung, dismissed, missed and skipped.')),
             if (_log.isNotEmpty)
