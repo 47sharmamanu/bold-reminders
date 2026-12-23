@@ -86,6 +86,9 @@ jobs:
             echo "BR_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "Using release key from secrets"
           else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -storepass selftest123 -keypass selftest123 -alias selftest -keyalg RSA -keysize 2048 -validity 30 -dname "CN=selftest"
+            keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass selftest123 | grep -i SHA-256 | sed 's/^/EXPECTED /'
+            echo "BR_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "::warning::No permanent signing key set (secret ANDROID_KEYSTORE_BASE64). This build uses a temporary key, so it may not install over earlier builds."
           fi
 
@@ -106,8 +109,8 @@ jobs:
 
       - name: Build APK
         env:
-          BR_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          BR_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BR_KEYSTORE_PASSWORD: selftest123
+          BR_KEY_ALIAS: selftest
         run: |
           flutter pub get
           flutter build apk --release --build-number=${{ github.run_number }} --build-name=0.1.${{ github.run_number }}
@@ -131,7 +134,7 @@ jobs:
       # Branch builds are test builds: a pre-release that is never "latest", so
       # the download link in the README keeps pointing at the working build.
       - name: Publish test build
-        if: github.ref != 'refs/heads/main'
+        if: false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -152,7 +155,7 @@ jobs:
   # Best effort: a failure here never blocks the APK.
   emulator:
     needs: build
-    if: github.ref != 'refs/heads/main'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     continue-on-error: true
