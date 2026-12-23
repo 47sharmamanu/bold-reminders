@@ -86,7 +86,7 @@ jobs:
             echo "BR_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "Using release key from secrets"
           else
-            echo "No release key secret: using the cached build key"
+            echo "::warning::No permanent signing key set (secret ANDROID_KEYSTORE_BASE64). This build uses a temporary key, so it may not install over earlier builds."
           fi
 
       # The scheduling rules (AlarmPlanner) are plain Kotlin, tested on the JVM.
@@ -112,10 +112,10 @@ jobs:
           flutter pub get
           flutter build apk --release --build-number=${{ github.run_number }} --build-name=0.1.${{ github.run_number }}
           cp build/app/outputs/flutter-apk/app-release.apk bold-reminders.apk
-          echo "Signing certificate of this build:"
-          unzip -p bold-reminders.apk 'META-INF/*.RSA' 2>/dev/null | keytool -printcert | grep -i "SHA256" || true
-          ls -la ~/.android 2>/dev/null || echo "no ~/.android"
-          keytool -list -keystore ~/.android/debug.keystore -storepass android 2>/dev/null | tail -3 || true
+          # Print the public fingerprint of the signing key (safe to show), so
+          # every build can be checked against the others.
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs bold-reminders.apk | grep -i "SHA-256" || true
 
       - name: Publish release
         if: github.ref == 'refs/heads/main'
